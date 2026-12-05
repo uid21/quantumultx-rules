@@ -1,0 +1,2 @@
+# Optional upstream event/telemetry domain.
+host, aet.spotify.com, reject

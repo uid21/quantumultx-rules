@@ -1,9 +1,11 @@
 import importlib.util
+from io import BytesIO
 import json
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError, URLError
 
 SPEC = importlib.util.spec_from_file_location(
     "rules", Path(__file__).resolve().parents[1] / "scripts/update_bilibili_pcdn.py"
@@ -30,6 +32,71 @@ DOMAIN-SUFFIX,p2ptun.qq.com
 DOMAIN-SUFFIX,youku.com
 DOMAIN-REGEX,.*p2p.*qq.com
 """
+
+
+class FetchTests(unittest.TestCase):
+    URL = "https://example.com/rules"
+
+    def setUp(self):
+        self.sleep = self.enterContext(patch.object(rules.time, "sleep"))
+        self.enterContext(patch.object(rules.random, "uniform", return_value=0))
+        self.urlopen = self.enterContext(patch.object(rules, "urlopen"))
+
+    def http_error(self, code, headers=None):
+        return HTTPError(self.URL, code, "test error", headers or {}, None)
+
+    def test_503_recovers_with_backoff(self):
+        self.urlopen.side_effect = [
+            self.http_error(503), self.http_error(503), BytesIO(b"valid")
+        ]
+        self.assertEqual("valid", rules.fetch_source(self.URL))
+        self.assertEqual([2, 6], [call.args[0] for call in self.sleep.call_args_list])
+
+    def test_429_honors_retry_after(self):
+        self.urlopen.side_effect = [self.http_error(429, {"Retry-After": "12"}), BytesIO(b"valid")]
+        self.assertEqual("valid", rules.fetch_source(self.URL))
+        self.sleep.assert_called_once_with(12)
+
+    def test_retry_after_http_date(self):
+        with patch.object(rules.time, "time", return_value=0):
+            self.assertEqual(10, rules.retry_after_seconds("Thu, 01 Jan 1970 00:00:10 GMT"))
+        self.assertEqual(0, rules.retry_after_seconds("invalid"))
+
+    def test_permanent_http_error_is_not_retried(self):
+        self.urlopen.side_effect = self.http_error(404)
+        with self.assertRaisesRegex(rules.UpdateError, "404"):
+            rules.fetch_source(self.URL)
+        self.assertEqual(1, self.urlopen.call_count)
+        self.sleep.assert_not_called()
+
+    def test_persistent_503_exhausts_four_attempts(self):
+        self.urlopen.side_effect = [self.http_error(503) for _ in range(4)]
+        with self.assertRaisesRegex(rules.UpdateError, "after 4 attempts"):
+            rules.fetch_source(self.URL)
+        self.assertEqual(4, self.urlopen.call_count)
+        self.assertEqual([2, 6, 18], [call.args[0] for call in self.sleep.call_args_list])
+
+    def test_retry_after_beyond_budget_stops_without_early_retry(self):
+        self.urlopen.side_effect = self.http_error(503, {"Retry-After": "120"})
+        with self.assertRaisesRegex(rules.UpdateError, "retry delay exceeds"):
+            rules.fetch_source(self.URL)
+        self.assertEqual(1, self.urlopen.call_count)
+        self.sleep.assert_not_called()
+
+    def test_network_failure_recovers(self):
+        self.urlopen.side_effect = [URLError("temporary network failure"), BytesIO(b"valid")]
+        self.assertEqual("valid", rules.fetch_source(self.URL))
+        self.sleep.assert_called_once_with(2)
+
+    def test_invalid_payload_is_not_retried(self):
+        for payload in (b"\xff", b"x" * (rules.MAX_BYTES + 1)):
+            with self.subTest(size=len(payload)):
+                self.urlopen.reset_mock()
+                self.urlopen.side_effect = [BytesIO(payload)]
+                with self.assertRaises(rules.UpdateError):
+                    rules.fetch_source(self.URL)
+                self.assertEqual(1, self.urlopen.call_count)
+        self.sleep.assert_not_called()
 
 
 class RuleTests(unittest.TestCase):

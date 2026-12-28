@@ -4,13 +4,17 @@
 from __future__ import annotations
 
 import argparse
+from email.utils import parsedate_to_datetime
 import fnmatch
 import hashlib
+from http.client import IncompleteRead
 import json
 from pathlib import Path
 import re
+import random
 import sys
 import time
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -131,8 +135,25 @@ def read_manual(root: Path) -> tuple[set, set]:
     return set(map(tuple, data["basic"])), set(map(tuple, data["extended"]))
 
 
+def retry_after_seconds(value: str | None) -> float:
+    if not value:
+        return 0
+    try:
+        return max(0, int(value))
+    except ValueError:
+        try:
+            return max(0, parsedate_to_datetime(value).timestamp() - time.time())
+        except (ValueError, TypeError, OverflowError, OSError):
+            return 0
+
+
 def fetch_source(url: str) -> str:
-    for attempt in range(2):
+    # Four attempts, with exponential backoff and jitter. The sleep budget
+    # keeps two sequential downloads within the workflow's five-minute limit
+    # under ordinary socket timeout behavior.
+    remaining_sleep = 40.0
+    for attempt in range(4):
+        retry_after = 0.0
         try:
             request = Request(url, headers={"User-Agent": "uid21-quantumultx-rules/1.0"})
             with urlopen(request, timeout=25) as response:
@@ -140,10 +161,26 @@ def fetch_source(url: str) -> str:
             if len(payload) > MAX_BYTES:
                 raise UpdateError(f"Upstream exceeded size limit: {url}")
             return payload.decode("utf-8-sig")
-        except (OSError, UnicodeError) as exc:
-            if attempt:
+        except HTTPError as exc:
+            error = exc
+            exc.close()
+            if exc.code not in {408, 429, 500, 502, 503, 504}:
                 raise UpdateError(f"Cannot read upstream: {url}: {exc}") from exc
-            time.sleep(1)
+            retry_after = retry_after_seconds(exc.headers.get("Retry-After") if exc.headers else None)
+        except (OSError, IncompleteRead) as exc:
+            error = exc
+        except UnicodeError as exc:
+            raise UpdateError(f"Cannot decode upstream: {url}: {exc}") from exc
+
+        if attempt == 3:
+            raise UpdateError(f"Cannot read upstream after 4 attempts: {url}: {error}") from error
+        delay = max(2 * 3 ** attempt + random.uniform(0, 1), retry_after)
+        if delay > remaining_sleep:
+            # Never retry earlier than requested just to fit the CI time budget.
+            raise UpdateError(f"Cannot read upstream: {url}: {error}; retry delay exceeds remaining budget") from error
+        remaining_sleep -= delay
+        print(f"Upstream attempt {attempt + 1}/4 failed: {url}: {error}; retrying in {delay:.1f}s", file=sys.stderr)
+        time.sleep(delay)
     raise AssertionError("unreachable")
 
 
